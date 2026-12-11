@@ -7,9 +7,14 @@ from typing import Any
 from ..models import JiraWorklog
 from ..models.jira.adf import adf_to_text
 from ..utils import parse_date
+from ..utils.truncation import mark_truncated
+from ..utils.urls import path_segment
 from .client import JiraClient
 
 logger = logging.getLogger("mcp-jira")
+
+# One worklog read stops after this many pages of 100 entries.
+MAX_WORKLOG_PAGES = 50
 
 
 class WorklogMixin(JiraClient):
@@ -101,7 +106,9 @@ class WorklogMixin(JiraClient):
             if original_estimate:
                 try:
                     fields = {"timetracking": {"originalEstimate": original_estimate}}
-                    self.jira.edit_issue(issue_id_or_key=issue_key, fields=fields)
+                    self.jira.edit_issue(
+                        issue_id_or_key=path_segment(issue_key), fields=fields
+                    )
                     original_estimate_updated = True
                     logger.info(f"Updated original estimate for issue {issue_key}")
                 except Exception as e:  # noqa: BLE001 - Intentional fallback with logging
@@ -129,13 +136,13 @@ class WorklogMixin(JiraClient):
             # Step 4: Add the worklog with remaining estimate adjustment
             if isinstance(worklog_data.get("comment"), dict) and self.config.is_cloud:
                 result = self._post_api3(
-                    f"issue/{issue_key}/worklog",
+                    f"issue/{path_segment(issue_key)}/worklog",
                     data=worklog_data,
                     params=params or None,
                 )
             else:
                 base_url = self.jira.resource_url("issue")
-                url = f"{base_url}/{issue_key}/worklog"
+                url = f"{base_url}/{path_segment(issue_key)}/worklog"
                 result = self.jira.post(url, data=worklog_data, params=params)
             if not isinstance(result, dict):
                 msg = f"Unexpected return value type from `jira.post`: {type(result)}"
@@ -215,29 +222,52 @@ class WorklogMixin(JiraClient):
             Exception: If there's an error getting the worklogs
         """
         try:
-            result = self.jira.issue_get_worklog(issue_key)
-            if not isinstance(result, dict):
-                msg = f"Unexpected return value type from `jira.issue_get_worklog`: {type(result)}"
-                logger.error(msg)
-                raise TypeError(msg)
-
-            # Process the worklogs
+            # `jira.issue_get_worklog()` calls GET /issue/{key}/worklog without
+            # pagination parameters, so Jira returns at most 20 entries by default.
+            # We paginate explicitly to retrieve all worklogs regardless of count.
+            base_url = self.jira.resource_url("issue")
+            url = f"{base_url}/{path_segment(issue_key)}/worklog"
+            page_size = 100
+            start_at = 0
             worklogs = []
-            for worklog in result.get("worklogs", []):
-                worklogs.append(
-                    {
-                        "id": worklog.get("id"),
-                        "comment": self._clean_text(worklog.get("comment", "")),
-                        "created": str(parse_date(worklog.get("created", ""))),
-                        "updated": str(parse_date(worklog.get("updated", ""))),
-                        "started": str(parse_date(worklog.get("started", ""))),
-                        "time_spent": worklog.get("timeSpent", ""),
-                        "time_spent_seconds": worklog.get("timeSpentSeconds", 0),
-                        "author": worklog.get("author", {}).get(
-                            "displayName", "Unknown"
-                        ),
-                    }
+
+            for _ in range(MAX_WORKLOG_PAGES):
+                result = self.jira.get(
+                    url, params={"maxResults": page_size, "startAt": start_at}
                 )
+                if not isinstance(result, dict):
+                    msg = (
+                        f"Unexpected return value type from worklog API: {type(result)}"
+                    )
+                    logger.error(msg)
+                    raise TypeError(msg)
+
+                page = result.get("worklogs", [])
+                for worklog in page:
+                    worklogs.append(
+                        {
+                            "id": worklog.get("id"),
+                            "comment": self._clean_text(worklog.get("comment", "")),
+                            "created": str(parse_date(worklog.get("created", ""))),
+                            "updated": str(parse_date(worklog.get("updated", ""))),
+                            "started": str(parse_date(worklog.get("started", ""))),
+                            "time_spent": worklog.get("timeSpent", ""),
+                            "time_spent_seconds": worklog.get("timeSpentSeconds", 0),
+                            "author": worklog.get("author", {}).get(
+                                "displayName", "Unknown"
+                            ),
+                        }
+                    )
+
+                start_at += len(page)
+                if start_at >= result.get("total", 0) or not page:
+                    break
+            else:
+                logger.warning(
+                    "Returning the first %d worklogs of %s", len(worklogs), issue_key
+                )
+                # The reported total says more worklogs exist.
+                return mark_truncated(worklogs, certain=True)
 
             return worklogs
         except Exception as e:

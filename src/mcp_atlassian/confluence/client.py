@@ -1,5 +1,6 @@
 """Base client module for Confluence API interactions."""
 
+import inspect
 import logging
 import os
 
@@ -8,9 +9,21 @@ from requests import Session
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from ..exceptions import MCPAtlassianAuthenticationError
-from ..utils.logging import get_masked_session_headers, log_config_param, mask_sensitive
+from ..preprocessing.base import user_lookup_scope
+from ..utils.http import (
+    configure_circuit_breaker,
+    configure_concurrency,
+    configure_default_timeout,
+    configure_rate_limit,
+    configure_retry,
+)
+from ..utils.logging import get_masked_session_headers, log_config_param
 from ..utils.oauth import configure_oauth_session
+from ..utils.proxy import apply_proxy_configuration
 from ..utils.ssl import configure_ssl_verification
+from ..utils.ssrf_adapter import bind_credentials_to_host, mount_ssrf_pinning
+from ..utils.urls import make_ssrf_redirect_hook
+from ..utils.user_agent import get_default_user_agent
 from .config import ConfluenceConfig
 
 # Configure logging
@@ -19,6 +32,20 @@ logger = logging.getLogger("mcp-atlassian")
 
 class ConfluenceClient:
     """Base client for Confluence API interactions."""
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Give every public method of a mixin one user lookup budget per call.
+
+        A tool call runs one fetcher method; the documents it converts share
+        that call's budget, however many helpers the method calls.
+        """
+        super().__init_subclass__(**kwargs)
+        for name, value in list(vars(cls).items()):
+            if name.startswith("_") or not inspect.isfunction(value):
+                continue
+            if inspect.isgeneratorfunction(value) or inspect.iscoroutinefunction(value):
+                continue
+            setattr(cls, name, user_lookup_scope(value))
 
     def __init__(self, config: ConfluenceConfig | None = None) -> None:
         """Initialize the Confluence client with given or environment config.
@@ -32,6 +59,10 @@ class ConfluenceClient:
             MCPAtlassianAuthenticationError: If OAuth authentication fails
         """
         self.config = config or ConfluenceConfig.from_env()
+        transport_url = self.config.url
+        # Fixed, code-built gateway URLs that may keep the deployment proxy.
+        # ``config.url`` can come from a request header, so it is never added.
+        proxy_trusted_urls: list[str] = []
 
         # Initialize the Confluence client based on auth type
         if self.config.auth_type == "oauth":
@@ -64,6 +95,9 @@ class ConfluenceClient:
                 # Cloud: use the Atlassian Cloud API URL
                 api_url = f"https://api.atlassian.com/ex/confluence/{self.config.oauth_config.cloud_id}"
                 is_cloud = True
+            transport_url = api_url
+            if not is_dc_oauth:
+                proxy_trusted_urls.append(api_url)
 
             # Initialize Confluence with the session
             self.confluence = Confluence(
@@ -77,7 +111,7 @@ class ConfluenceClient:
             logger.debug(
                 f"Initializing Confluence client with Token (PAT) auth. "
                 f"URL: {self.config.url}, "
-                f"Token (masked): {mask_sensitive(str(self.config.personal_token))}"
+                f"Token length: {len(str(self.config.personal_token))}"
             )
             self.confluence = Confluence(
                 url=self.config.url,
@@ -86,6 +120,35 @@ class ConfluenceClient:
                 verify_ssl=self.config.ssl_verify,
                 timeout=self.config.timeout,
             )
+        elif self.config.auth_type == "cert":
+            logger.debug(
+                f"Initializing Confluence client with mTLS certificate auth. "
+                f"URL: {self.config.url}, "
+                f"Cert configured: {bool(self.config.client_cert)}"
+            )
+            self.confluence = Confluence(
+                url=self.config.url,
+                cloud=self.config.is_cloud,
+                verify_ssl=self.config.ssl_verify,
+                timeout=self.config.timeout,
+            )
+            self.confluence._session.trust_env = False
+        elif self.config.auth_type == "external":
+            logger.debug(
+                f"Initializing Confluence client in external auth passthrough mode. "
+                f"URL: {self.config.url}"
+            )
+            session = Session()
+            session.trust_env = False
+            self.confluence = Confluence(
+                url=self.config.url,
+                session=session,
+                cloud=self.config.is_cloud,
+                verify_ssl=self.config.ssl_verify,
+                timeout=self.config.timeout,
+            )
+            # Ensure no Authorization header is carried over from defaults
+            self.confluence._session.headers.pop("Authorization", None)
         else:  # basic auth
             logger.debug(
                 f"Initializing Confluence client with Basic auth. "
@@ -112,38 +175,77 @@ class ConfluenceClient:
         if self.config.auth_type in ("pat", "oauth"):
             self.confluence._session.trust_env = False
 
+        if self.config.no_proxy and isinstance(self.config.no_proxy, str):
+            os.environ["NO_PROXY"] = self.config.no_proxy
+            log_config_param(logger, "Confluence", "NO_PROXY", self.config.no_proxy)
+
         # Configure SSL verification using the shared utility
-        configure_ssl_verification(
+        effective_verify = configure_ssl_verification(
             service_name="Confluence",
-            url=self.config.url,
+            url=transport_url,
             session=self.confluence._session,
             ssl_verify=self.config.ssl_verify,
             client_cert=self.config.client_cert,
             client_key=self.config.client_key,
             client_key_password=self.config.client_key_password,
+            no_proxy=self.config.no_proxy,
+        )
+        # atlassian-python-api passes verify=self.verify_ssl on every request,
+        # which overrides session.verify; keep the wrapper in sync so an
+        # operator CA bundle applies to normal API calls too.
+        self.confluence.verify_ssl = effective_verify
+
+        # Validate redirects for SSRF on every outbound call from this session
+        # (covers direct _session.get() paths and global/stdio fetchers, not just
+        # the per-user HTTP path).
+        self.confluence._session.hooks["response"].append(make_ssrf_redirect_hook())
+        # Pin DNS resolution against rebinding: resolve+validate once and connect
+        # to that address, closing the validate→reconnect TOCTOU. Preserves TLS SNI.
+        mount_ssrf_pinning(self.confluence._session, *proxy_trusted_urls)
+
+        # atlassian-python-api's built-in retry_with_header performs an UNBOUNDED,
+        # header-driven retry (``time.sleep(int(Retry-After)); retry``). It melts
+        # down when a gateway returns ``Retry-After: 0`` — endless zero-delay retries
+        # that the server then treats as anonymous, surfacing a spurious 401 — and it
+        # now overlaps with configure_retry() below. Disable it so the bounded
+        # urllib3 Retry policy is the single source of retry truth.
+        self.confluence.retry_with_header = False
+
+        # Apply HTTP hardening (bounded read retries by default, the rest opt-in)
+        # after SSL setup and after the pinning adapter is mounted: these
+        # wrappers patch send() in place on whatever adapters are mounted now,
+        # so mounting the pinning adapter later would silently drop them.
+        configure_retry(self.confluence._session, service="Confluence")
+        configure_concurrency(self.confluence._session, service="Confluence")
+        configure_rate_limit(self.confluence._session, service="Confluence")
+        configure_circuit_breaker(self.confluence._session, service="Confluence")
+        configure_default_timeout(
+            self.confluence._session, self.config.timeout, service="Confluence"
         )
 
-        # Proxy configuration
-        proxies = {}
-        if self.config.http_proxy:
-            proxies["http"] = self.config.http_proxy
-        if self.config.https_proxy:
-            proxies["https"] = self.config.https_proxy
-        if self.config.socks_proxy:
-            proxies["socks"] = self.config.socks_proxy
-        if proxies:
-            self.confluence._session.proxies.update(proxies)
-            for k, v in proxies.items():
-                log_config_param(
-                    logger, "Confluence", f"{k.upper()}_PROXY", v, sensitive=True
-                )
-        if self.config.no_proxy and isinstance(self.config.no_proxy, str):
-            os.environ["NO_PROXY"] = self.config.no_proxy
-            log_config_param(logger, "Confluence", "NO_PROXY", self.config.no_proxy)
+        self.confluence._session = apply_proxy_configuration(
+            logger=logger,
+            service_name="Confluence",
+            session=self.confluence._session,
+            config=self.config,
+            target_url=transport_url,
+        )
+
+        # Set an explicit User-Agent so requests aren't blocked by WAFs that
+        # reject the default ``python-requests/X.Y`` header. User-supplied
+        # custom headers below can still override this.
+        self.confluence._session.headers["User-Agent"] = get_default_user_agent()
 
         # Apply custom headers if configured
         if self.config.custom_headers:
             self._apply_custom_headers()
+        # Credentials and custom headers belong to the service host only.
+        custom_headers = self.config.custom_headers
+        bind_credentials_to_host(
+            self.confluence._session,
+            transport_url,
+            list(custom_headers) if isinstance(custom_headers, dict) else [],
+        )
 
         # Import here to avoid circular imports
         from ..preprocessing.confluence import ConfluencePreprocessor
@@ -151,7 +253,7 @@ class ConfluenceClient:
         self.preprocessor = ConfluencePreprocessor(base_url=self.config.url)
 
         # Test authentication during initialization (in debug mode only)
-        if logger.isEnabledFor(logging.DEBUG):
+        if logger.isEnabledFor(logging.DEBUG) and self.config.auth_type != "external":
             try:
                 self._validate_authentication()
             except MCPAtlassianAuthenticationError:
@@ -159,6 +261,31 @@ class ConfluenceClient:
                     "Authentication validation failed during client initialization - "
                     "continuing anyway"
                 )
+
+    def close(self) -> None:
+        """Close the underlying requests session and release pooled connections."""
+        session = getattr(self.confluence, "_session", None)
+        if session is not None:
+            session.close()
+
+    def _v1_rest_base_url(self) -> str:
+        """Return the base URL for direct Confluence REST API v1 calls.
+
+        Confluence Cloud OAuth uses the Atlassian API gateway base URL stored on
+        the underlying client. V1 REST calls through that gateway require the
+        ``/wiki`` product prefix before ``/rest/api``.
+
+        Returns:
+            Base URL suitable for appending ``/rest/api/...``.
+        """
+        if self.config.auth_type == "oauth" and self.config.is_cloud:
+            base_url = self.confluence.url.rstrip("/")
+        else:
+            base_url = self.config.url.rstrip("/")
+
+        if self.config.is_cloud and not base_url.endswith("/wiki"):
+            base_url = f"{base_url}/wiki"
+        return base_url
 
     def _validate_authentication(self) -> None:
         """Validate authentication by making a simple API call."""

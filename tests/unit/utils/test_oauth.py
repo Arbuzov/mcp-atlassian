@@ -1,6 +1,7 @@
 """Tests for the OAuth utilities."""
 
 import json
+import logging
 import time
 import urllib.parse
 from unittest.mock import MagicMock, patch
@@ -182,6 +183,192 @@ class TestOAuthConfig:
         assert result is False
         assert config.access_token is None
         assert config.refresh_token is None
+
+    @pytest.mark.parametrize(
+        ("body", "expected_fragment"),
+        [
+            (
+                '{"error":"invalid_grant","error_description":"bad code",'
+                '"access_token":"LEAKED-ACCESS-TOKEN"}',
+                "error='invalid_grant'",
+            ),
+            ("not json LEAKED-ACCESS-TOKEN", "Response body omitted."),
+        ],
+    )
+    @patch("requests.post")
+    def test_exchange_code_failure_does_not_log_response_body(
+        self, mock_post, body, expected_fragment, caplog
+    ):
+        """A failed token response is summarized without its raw body."""
+        mock_response = MagicMock()
+        mock_response.ok = False
+        mock_response.status_code = 400
+        mock_response.text = body
+        mock_response.json.side_effect = lambda: json.loads(body)
+        mock_post.return_value = mock_response
+
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="read:jira-work",
+        )
+        with caplog.at_level(logging.DEBUG, logger="mcp-atlassian.oauth"):
+            assert config.exchange_code_for_tokens("test-code") is False
+
+        assert "LEAKED-ACCESS-TOKEN" not in caplog.text
+        assert expected_fragment in caplog.text
+
+    @patch("requests.post")
+    def test_exchange_code_malformed_success_body_is_not_logged(
+        self, mock_post, caplog
+    ):
+        """A 200 response that is not JSON is not echoed into the log."""
+        mock_response = MagicMock()
+        mock_response.ok = True
+        mock_response.status_code = 200
+        mock_response.text = "<html>LEAKED-ACCESS-TOKEN</html>"
+        mock_response.json.side_effect = json.JSONDecodeError("Expecting value", "", 0)
+        mock_post.return_value = mock_response
+
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="read:jira-work",
+        )
+        with caplog.at_level(logging.DEBUG, logger="mcp-atlassian.oauth"):
+            assert config.exchange_code_for_tokens("test-code") is False
+
+        assert "LEAKED-ACCESS-TOKEN" not in caplog.text
+
+    @patch("requests.post")
+    def test_refresh_adopts_tokens_already_refreshed_by_other_instance(self, mock_post):
+        """A stale instance adopts valid stored tokens instead of re-refreshing."""
+        stored = {
+            "access_token": "rotated-access",
+            "refresh_token": "rotated-refresh",
+            "expires_at": time.time() + 3600,
+        }
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="read:jira-work",
+            access_token="stale-access",
+            refresh_token="stale-refresh",
+            expires_at=time.time() - 10,
+        )
+        with patch("keyring.get_password", return_value=json.dumps(stored)):
+            assert config.refresh_access_token() is True
+
+        mock_post.assert_not_called()
+        assert config.access_token == "rotated-access"
+        assert config.refresh_token == "rotated-refresh"
+        assert config.expires_at == stored["expires_at"]
+
+    @patch("requests.post")
+    def test_refresh_uses_newer_stored_refresh_token(self, mock_post):
+        """An expired stored access token still refreshes with the stored refresh token."""
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+        }
+        mock_post.return_value = mock_response
+        stored = {
+            "access_token": "old-access",
+            "refresh_token": "stored-refresh",
+            "expires_at": time.time() - 10,
+        }
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="read:jira-work",
+            refresh_token="stale-refresh",
+            expires_at=time.time() - 7200,
+        )
+        with (
+            patch("keyring.get_password", return_value=json.dumps(stored)),
+            patch.object(OAuthConfig, "_save_tokens"),
+        ):
+            assert config.refresh_access_token() is True
+
+        assert mock_post.call_args.kwargs["data"]["refresh_token"] == "stored-refresh"
+        assert config.refresh_token == "new-refresh"
+
+    @patch("requests.post")
+    @pytest.mark.parametrize(
+        "stored_key, stored_base_url, stored_age",
+        [
+            # Newer entry of another Data Center instance, under the unscoped key
+            ("unscoped", "https://other.example.com", 3600),
+            # Same instance, but older than memory (the last save failed)
+            ("scoped", "https://jira.example.com", -7200),
+        ],
+    )
+    def test_refresh_ignores_foreign_or_older_stored_tokens(
+        self, mock_post, stored_key, stored_base_url, stored_age
+    ):
+        """Only a newer entry for this same instance replaces the refresh token."""
+        mock_post.return_value.json.return_value = {"access_token": "new-access"}
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="WRITE",
+            base_url="https://jira.example.com",
+            refresh_token="own-refresh",
+            expires_at=time.time() - 10,
+        )
+        keys = ["oauth-test-client-id"]
+        if stored_key == "scoped":
+            keys.append(config._get_keyring_username())
+        entry = json.dumps(
+            {
+                "access_token": "stored-access",
+                "refresh_token": "stored-refresh",
+                "expires_at": time.time() + stored_age,
+                "base_url": stored_base_url,
+            }
+        )
+        entries = dict.fromkeys(keys, entry)
+        with (
+            patch("keyring.get_password", side_effect=lambda _, u: entries.get(u)),
+            patch.object(OAuthConfig, "_save_tokens"),
+        ):
+            assert config.refresh_access_token() is True
+
+        assert mock_post.call_args.kwargs["data"]["refresh_token"] == "own-refresh"
+
+    @patch("requests.post")
+    def test_refresh_ignores_token_file_of_another_site(self, mock_post):
+        """The file fallback is not scoped by name, so its site must match."""
+        mock_post.return_value.json.return_value = {"access_token": "new-access"}
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="read:jira-work",
+            cloud_id="own-site",
+            refresh_token="own-refresh",
+            expires_at=time.time() - 10,
+        )
+        other = {
+            "access_token": "other-access",
+            "refresh_token": "other-refresh",
+            "expires_at": time.time() + 3600,
+            "cloud_id": "other-site",
+        }
+        with (
+            patch.object(OAuthConfig, "_load_tokens_from_file", return_value=other),
+            patch.object(OAuthConfig, "_save_tokens"),
+        ):
+            assert config.refresh_access_token() is True
+
+        assert mock_post.call_args.kwargs["data"]["refresh_token"] == "own-refresh"
 
     @patch("requests.post")
     def test_refresh_access_token_success(self, mock_post):
@@ -440,36 +627,28 @@ class TestOAuthConfig:
         # Verify fallback to file was used
         mock_save_to_file.assert_called_once()
 
-    @patch("pathlib.Path.mkdir")
-    @patch("json.dump")
-    def test_save_tokens_to_file(self, mock_dump, mock_mkdir):
-        """Test _save_tokens_to_file method."""
-        # Mock open
-        mock_open = MagicMock()
-        with patch("builtins.open", mock_open):
-            config = OAuthConfig(
-                client_id="test-client-id",
-                client_secret="test-client-secret",
-                redirect_uri="https://example.com/callback",
-                scope="read:jira-work write:jira-work",
-                cloud_id="test-cloud-id",
-                refresh_token="test-refresh-token",
-                access_token="test-access-token",
-                expires_at=1234567890,
-            )
+    def test_save_tokens_to_file(self, tmp_path):
+        """Test _save_tokens_to_file writes the token JSON to the fallback file."""
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="read:jira-work write:jira-work",
+            cloud_id="test-cloud-id",
+            refresh_token="test-refresh-token",
+            access_token="test-access-token",
+            expires_at=1234567890,
+        )
+        with patch("mcp_atlassian.utils.oauth.Path.home", return_value=tmp_path):
             config._save_tokens_to_file()
 
-            # Should create directory and save tokens
-            mock_mkdir.assert_called_once()
-            mock_open.assert_called_once()
-            mock_dump.assert_called_once()
-
-            # Check saved data
-            saved_data = mock_dump.call_args[0][0]
-            assert saved_data["refresh_token"] == "test-refresh-token"
-            assert saved_data["access_token"] == "test-access-token"
-            assert saved_data["expires_at"] == 1234567890
-            assert saved_data["cloud_id"] == "test-cloud-id"
+        token_path = tmp_path / ".mcp-atlassian" / "oauth-test-client-id.json"
+        assert token_path.exists()
+        saved_data = json.loads(token_path.read_text())
+        assert saved_data["refresh_token"] == "test-refresh-token"
+        assert saved_data["access_token"] == "test-access-token"
+        assert saved_data["expires_at"] == 1234567890
+        assert saved_data["cloud_id"] == "test-cloud-id"
 
     @patch("keyring.get_password")
     @patch.object(OAuthConfig, "_load_tokens_from_file")
@@ -1219,3 +1398,48 @@ class TestDataCenterOAuth:
         token_json = mock_set_pw.call_args[0][2]
         data = json.loads(token_json)
         assert data["base_url"] == self.DC_BASE_URL
+
+
+class TestTokenFilePermissionsRegression:
+    """Regression (GHSA-g5xv, GHSA-76pr, GHSA-4596) — the OAuth token file must
+    not be world/group-readable.
+
+    ``_save_tokens_to_file`` used to create ``~/.mcp-atlassian`` with
+    ``mkdir(exist_ok=True)`` (no mode) and write ``oauth-<client>.json`` with
+    ``open(..., "w")`` (no chmod), so the refresh and access tokens landed with the
+    process umask's default permissions (commonly 0o644, i.e. group/world-readable).
+    This test forces a permissive umask so the result is deterministic regardless
+    of the runner, then asserts the file is owner-only (0o600).
+    """
+
+    @pytest.mark.security_regression
+    def test_saved_token_file_is_not_group_or_world_readable(self, tmp_path) -> None:
+        """The persisted OAuth token file must be owner-only (0o600)."""
+        import os
+        import stat
+
+        config = OAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            redirect_uri="https://example.com/callback",
+            scope="read:jira-work",
+            cloud_id="test-cloud-id",
+            refresh_token="secret-refresh-token",
+            access_token="secret-access-token",
+            expires_at=1234567890,
+        )
+
+        old_umask = os.umask(0o022)  # permissive -> pre-fix file would be 0o644
+        try:
+            with patch("mcp_atlassian.utils.oauth.Path.home", return_value=tmp_path):
+                config._save_tokens_to_file()
+        finally:
+            os.umask(old_umask)
+
+        token_path = tmp_path / ".mcp-atlassian" / "oauth-test-client-id.json"
+        assert token_path.exists(), "token file was not written"
+        mode = stat.S_IMODE(token_path.stat().st_mode)
+        assert mode & 0o077 == 0, (
+            "OAuth token file must not be group/world-readable (expected 0o600); "
+            f"got {oct(mode)}"
+        )

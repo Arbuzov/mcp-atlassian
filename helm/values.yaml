@@ -105,7 +105,8 @@ persistence:
   size: 1Gi
   # existingClaim: ""
 
-# Authentication Mode: "api-token", "personal-token", "oauth", or "byot" (bring your own token)
+# Authentication Mode: "api-token", "personal-token", "oauth", "byot"
+# (bring your own token), or "external" (trusted proxy header passthrough).
 authMode: "api-token"
 
 # Confluence Configuration
@@ -131,6 +132,9 @@ confluence:
   # Custom headers (comma-separated key=value pairs)
   customHeaders: ""
 
+  # Incoming MCP request header names to pass through (comma-separated)
+  passthroughHeaders: ""
+
 # Jira Configuration
 jira:
   enabled: true
@@ -153,6 +157,9 @@ jira:
 
   # Custom headers (comma-separated key=value pairs)
   customHeaders: ""
+
+  # Incoming MCP request header names to pass through (comma-separated)
+  passthroughHeaders: ""
 
 # OAuth 2.0 Configuration (Cloud only)
 # Required when authMode: oauth or byot
@@ -183,13 +190,30 @@ oauthProxy:
   # Require consent page during OAuth authorize flow.
   requireConsent: true
 
+  # Advertise and resolve CIMD (Client ID Metadata Document) client IDs.
+  # Set to false for air-gapped/restricted-egress deployments: the server
+  # can't fetch a client's CIMD URL there, so advertising CIMD only breaks
+  # clients that try it before falling back to DCR.
+  enableCimd: true
+
 # OAuth proxy client storage backend for registered clients.
 # "default": use FastMCP default encrypted storage.
 # "factory": load custom storage via import path.
+#
+# importPath is only imported when its module is under key_value.* (the
+# storage library this chart's image already depends on; its Redis backend
+# works with no extra install, other backends such as PostgreSQL or MongoDB
+# need their own optional extra installed into the image) or
+# mcp_atlassian.storage.* (reserved for this project's own factories; nothing
+# ships there yet), and the callable must be defined there too, not only
+# imported into such a module. A factory outside those namespaces needs
+# ATLASSIAN_OAUTH_CLIENT_STORAGE_ALLOW_ARBITRARY_FACTORY=true, set through
+# extraEnv below — deliberately not a sibling value here, so enabling it is a
+# separate, visible step rather than one more line in this same block.
 oauthClientStorage:
   mode: "default" # default | factory
   factory:
-    importPath: "" # e.g. "my_pkg.storage:create_store"
+    importPath: "" # e.g. "key_value.aio.stores.redis:RedisStore"
     # Optional JSON object passed to the factory.
     configJson: ""
     # Optionally source JSON from an existing secret key.
@@ -204,16 +228,25 @@ proxy:
   https: ""
   noProxy: "localhost,127.0.0.1"
   socks: ""
+  wpad:
+    enabled: false
+    url: ""
 
   # Service-specific proxy overrides
   confluence:
     http: ""
     https: ""
     noProxy: ""
+    wpad:
+      enabled: null # Set true/false to override the global WPAD toggle for Confluence
+      url: ""
   jira:
     http: ""
     https: ""
     noProxy: ""
+    wpad:
+      enabled: null # Set true/false to override the global WPAD toggle for Jira
+      url: ""
 
 # Server Configuration
 config:

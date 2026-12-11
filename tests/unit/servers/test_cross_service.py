@@ -305,8 +305,8 @@ class TestSharedSSLProxyConfiguration:
                 confluence_domain = confluence_config.url.split("://")[1].split("/")[0]
 
                 # Both should have SSL ignore adapters
-                assert f"https://{jira_domain}" in jira_session.adapters
-                assert f"https://{confluence_domain}" in confluence_session.adapters
+                assert f"https://{jira_domain}/" in jira_session.adapters
+                assert f"https://{confluence_domain}/" in confluence_session.adapters
 
     def test_proxy_configuration_shared(self):
         """Test that proxy configuration is shared between services."""
@@ -314,6 +314,8 @@ class TestSharedSSLProxyConfiguration:
             "HTTP_PROXY": "http://proxy.example.com:8080",
             "HTTPS_PROXY": "https://proxy.example.com:8443",
             "NO_PROXY": "localhost,127.0.0.1",
+            "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
+            "ATLASSIAN_PROXY_WPAD_URL": "http://wpad.example.com/wpad.dat",
         }
 
         with MockEnvironment.basic_auth_env():
@@ -321,14 +323,46 @@ class TestSharedSSLProxyConfiguration:
                 jira_config = JiraConfig.from_env()
                 confluence_config = ConfluenceConfig.from_env()
 
-                # Both services should have the same proxy configuration
                 assert jira_config.http_proxy == proxy_config["HTTP_PROXY"]
                 assert jira_config.https_proxy == proxy_config["HTTPS_PROXY"]
                 assert jira_config.no_proxy == proxy_config["NO_PROXY"]
+                assert jira_config.proxy_wpad_enable is True
+                assert jira_config.proxy_wpad_url == "http://wpad.example.com/wpad.dat"
 
                 assert confluence_config.http_proxy == proxy_config["HTTP_PROXY"]
                 assert confluence_config.https_proxy == proxy_config["HTTPS_PROXY"]
                 assert confluence_config.no_proxy == proxy_config["NO_PROXY"]
+                assert confluence_config.proxy_wpad_enable is True
+                assert (
+                    confluence_config.proxy_wpad_url
+                    == "http://wpad.example.com/wpad.dat"
+                )
+
+    def test_service_specific_wpad_overrides_remain_independent(self):
+        """Test Jira and Confluence can override global WPAD settings independently."""
+        with MockEnvironment.basic_auth_env():
+            with patch.dict(
+                os.environ,
+                {
+                    "ATLASSIAN_PROXY_WPAD_ENABLE": "true",
+                    "ATLASSIAN_PROXY_WPAD_URL": "http://global-wpad.example.com/wpad.dat",
+                    "JIRA_PROXY_WPAD_ENABLE": "false",
+                    "CONFLUENCE_PROXY_WPAD_URL": "http://conf-wpad.example.com/wpad.dat",
+                },
+            ):
+                jira_config = JiraConfig.from_env()
+                confluence_config = ConfluenceConfig.from_env()
+
+                assert jira_config.proxy_wpad_enable is False
+                assert (
+                    jira_config.proxy_wpad_url
+                    == "http://global-wpad.example.com/wpad.dat"
+                )
+                assert confluence_config.proxy_wpad_enable is True
+                assert (
+                    confluence_config.proxy_wpad_url
+                    == "http://conf-wpad.example.com/wpad.dat"
+                )
 
 
 class TestConcurrentServiceInitialization:
