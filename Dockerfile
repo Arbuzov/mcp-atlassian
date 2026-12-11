@@ -27,8 +27,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Then, copy the rest of the project source code and install it
 COPY . /app
+# Docker tags use -fork.N, while Python packages use the +fork.N local suffix.
 RUN if [ -n "$VERSION" ] && echo "$VERSION" | grep -qE '^[0-9]'; then \
-      sed -i "s/fallback-version = \"0.0.0\"/fallback-version = \"$VERSION\"/" pyproject.toml; \
+      package_version="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)-fork\.([0-9]+)$/\1+fork.\2/')"; \
+      sed -i "s/fallback-version = \"0.0.0\"/fallback-version = \"$package_version\"/" pyproject.toml; \
     fi
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
